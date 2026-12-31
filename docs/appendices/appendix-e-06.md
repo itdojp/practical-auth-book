@@ -7,7 +7,9 @@ title: "付録E-6: 第6章演習問題解答"
 
 ## 問題1：OAuth 2.0クライアントの実装
 
-### 解答
+### 解答（固定した合成 IdP/API 向けの学習例）
+
+実用のクライアント実装は公式 SDK を利用し、送信先を信頼済み設定に固定する。この例は単一ユーザー・単一の架空プロバイダー・読取り API のみを扱い、実サービスの資格情報を使用しない。トークンの保管・リフレッシュの永続化、競合制御、失効、監視は別途設計する。[RFC 6750 §5.3](https://www.rfc-editor.org/rfc/rfc6750.html#section-5.3)、[RFC 9700](https://www.rfc-editor.org/rfc/rfc9700.html) を参照。
 
 ```python
 import secrets
@@ -32,6 +34,11 @@ class SecureOAuth2Client:
     def __init__(self, client_id: str, client_secret: Optional[str] = None,
                  auth_endpoint: str = None, token_endpoint: str = None,
                  is_public_client: bool = False):
+        # 単一の検証用 IdP に固定する。本番の管理設定や入力URLを流用しない。
+        if (auth_endpoint, token_endpoint) != (
+            'https://auth.example.com/authorize', 'https://auth.example.com/token'
+        ):
+            raise SecurityError("Unapproved endpoints")
         self.client_id = client_id
         self.client_secret = client_secret
         self.auth_endpoint = auth_endpoint
@@ -76,9 +83,11 @@ class SecureOAuth2Client:
                                **kwargs) -> Tuple[str, str]:
         """認可URLの生成（PKCE対応）"""
         
+        if redirect_uri != 'https://app.example.com/callback':
+            raise SecurityError("Unregistered callback")
         # State生成（CSRF対策）
         state = secrets.token_urlsafe(32)
-        
+
         # PKCE生成
         code_verifier, code_challenge = self.generate_pkce_pair()
         
@@ -102,7 +111,9 @@ class SecureOAuth2Client:
             'code_challenge_method': 'S256'
         }
         
-        # 追加パラメータ
+        # プロトコルの安全性に関わるパラメータは上書き不可。
+        if set(kwargs) - {'prompt'}:
+            raise SecurityError("Unsupported authorization option")
         params.update(kwargs)
         
         auth_url = f"{self.auth_endpoint}?{urlencode(params)}"
@@ -113,23 +124,20 @@ class SecureOAuth2Client:
                                     session_id: str) -> Dict:
         """認可コードをトークンに交換"""
         
-        # URLパース
+        # この例では登録された HTTPS callback のみを受け付ける。
         parsed = urlparse(authorization_response)
-        params = parse_qs(parsed.query)
-        
-        # エラーチェック
+        target = urlparse('https://app.example.com/callback')
+        if (parsed.scheme, parsed.netloc, parsed.path) != (
+            target.scheme, target.netloc, target.path
+        ) or parsed.fragment or parsed.params:
+            raise SecurityError("Unexpected callback")
+        params = parse_qs(parsed.query, keep_blank_values=True)
         if 'error' in params:
-            error = params['error'][0]
-            error_description = params.get('error_description', [''])[0]
-            raise OAuthError(f"Authorization failed: {error} - {error_description}")
-        
-        # 必須パラメータチェック
-        if 'code' not in params or 'state' not in params:
-            raise OAuthError("Missing required parameters")
-        
+            raise OAuthError("Authorization failed")
+        if any(len(params.get(k, [])) != 1 or not params[k][0] for k in ('code', 'state')):
+            raise OAuthError("Missing or ambiguous callback parameters")
         code = params['code'][0]
         state = params['state'][0]
-        
         # セッション取得と検証
         session = self._sessions.get(session_id)
         if not session:
@@ -167,12 +175,12 @@ class SecureOAuth2Client:
             async with session.post(
                 self.token_endpoint,
                 data=token_data,
-                headers={'Accept': 'application/json'}
+                headers={'Accept': 'application/json'},
+                allow_redirects=False, ssl=True,
+                timeout=aiohttp.ClientTimeout(total=10)
             ) as response:
                 if response.status != 200:
-                    error_data = await response.json()
-                    raise OAuthError(f"Token exchange failed: {error_data}")
-                
+                    raise OAuthError("Token exchange failed")
                 tokens = await response.json()
         
         # トークンの保存
@@ -205,8 +213,9 @@ class SecureOAuth2Client:
         await asyncio.sleep(delay)
         try:
             await self.refresh_access_token()
-        except Exception as e:
-            print(f"Auto-refresh failed: {e}")
+        except Exception:
+            # 認証情報や外部サービスの本文をログへ出さない。
+            print("Auto-refresh failed")
     
     async def get_access_token(self) -> str:
         """有効なアクセストークンの取得"""
@@ -262,47 +271,39 @@ class SecureOAuth2Client:
                 async with session.post(
                     self.token_endpoint,
                     data=refresh_data,
-                    headers={'Accept': 'application/json'}
+                    headers={'Accept': 'application/json'},
+                    allow_redirects=False, ssl=True,
+                    timeout=aiohttp.ClientTimeout(total=10)
                 ) as response:
-                    if response.status == 401:
-                        # リフレッシュトークンが無効
+                    if response.status in (400, 401):
                         self._clear_tokens()
-                        raise AuthenticationRequired("Refresh token invalid")
-                    
+                        raise AuthenticationRequired("Refresh token rejected; reauthenticate")
                     if response.status != 200:
-                        error_data = await response.json()
-                        raise OAuthError(f"Token refresh failed: {error_data}")
+                        raise OAuthError("Token refresh failed")
                     
                     tokens = await response.json()
             
             # 新しいトークンの保存
             await self._store_tokens(tokens)
     
-    async def make_authenticated_request(self, url: str, method: str = 'GET',
-                                       **kwargs) -> aiohttp.ClientResponse:
-        """認証付きHTTPリクエスト"""
-        
-        # トークン取得
+    async def make_authenticated_request(self, url: str) -> Dict:
+        """この演習専用の読み取り API だけに Bearer を送る。"""
+        if url != 'https://api.example.com/user/profile':
+            raise SecurityError("Unapproved resource endpoint")
         access_token = await self.get_access_token()
-        
-        # ヘッダー設定
-        headers = kwargs.get('headers', {})
-        headers['Authorization'] = f'Bearer {access_token}'
-        kwargs['headers'] = headers
-        
+        headers = {'Authorization': f'Bearer {access_token}'}
         async with aiohttp.ClientSession() as session:
-            async with session.request(method, url, **kwargs) as response:
-                # 401の場合は一度だけリトライ
+            async with session.get(
+                url, headers=headers, allow_redirects=False, ssl=True,
+                timeout=aiohttp.ClientTimeout(total=10)
+            ) as response:
                 if response.status == 401:
-                    await self.refresh_access_token()
-                    access_token = await self.get_access_token()
-                    headers['Authorization'] = f'Bearer {access_token}'
-                    
-                    # リトライ
-                    async with session.request(method, url, **kwargs) as retry_response:
-                        return retry_response
-                
-                return response
+                    self._clear_tokens()
+                    raise AuthenticationRequired("Reauthenticate")
+                if response.status != 200:
+                    raise OAuthError("Resource request failed")
+                # context が閉じる前に JSON を取り出す。
+                return await response.json()
     
     def _clear_tokens(self):
         """トークンのクリア"""
@@ -347,16 +348,15 @@ async def main():
     # コールバック処理（実際はWebフレームワークで処理）
     callback_url = input("Enter callback URL: ")
     
-    # トークン取得
-    tokens = await client.exchange_code_for_token(callback_url, session_id)
-    print(f"Access token obtained: {tokens['access_token'][:20]}...")
-    
-    # API呼び出し
-    response = await client.make_authenticated_request(
+    # トークンを取得するが値は表示しない。
+    await client.exchange_code_for_token(callback_url, session_id)
+    print("Access token obtained")
+
+    # 登録済みの合成 API 呼び出し。実ユーザーデータは表示しない。
+    data = await client.make_authenticated_request(
         'https://api.example.com/user/profile'
     )
-    data = await response.json()
-    print(f"User data: {data}")
+    print("Synthetic profile received" if isinstance(data, dict) else "Unexpected response")
 
 if __name__ == "__main__":
     asyncio.run(main())
@@ -371,8 +371,8 @@ if __name__ == "__main__":
    - リフレッシュトークン：暗号化して保存
 4. **エラーハンドリング**：
    - 適切な例外クラス
-   - 401エラーでの自動リトライ
-   - セッションタイムアウト
+   - APIの401では再認証を要求し、任意送信先への再試行は行わない
+   - セッションタイムアウト。リダイレクト・TLS例外・応答本文のログ出力は禁止
 
 ## 問題2：脆弱性の発見と修正
 
@@ -442,6 +442,7 @@ class SecureOAuthClient:
         # 修正4: redirect_uriの検証
         if not self._validate_redirect_uri(redirect_uri):
             raise ValueError("Invalid redirect URI")
+        session['oauth_redirect_uri'] = redirect_uri
         
         params = {
             'client_id': self.client_id,
@@ -457,18 +458,20 @@ class SecureOAuthClient:
     def handle_callback(self, request, session):
         code = request.args.get('code')
         state = request.args.get('state')
-        
         # 修正5: state検証
-        if not state or state != session.get('oauth_state'):
-            raise SecurityError("Invalid state - possible CSRF attack")
+        if not code or not state or not session.get('oauth_state') or not secrets.compare_digest(state, session['oauth_state']):
+            raise SecurityError("Invalid callback")
         
         # 修正6: stateの有効期限チェック
         if time.time() - session.get('oauth_timestamp', 0) > 600:
             raise SecurityError("State expired")
         
-        # セッションから削除
+        # 一度だけ消費。実運用では共有ストアで原子的に処理する。
         session.pop('oauth_state', None)
         verifier = session.pop('pkce_verifier', None)
+        redirect_uri = session.pop('oauth_redirect_uri', None)
+        if not verifier or not redirect_uri:
+            raise SecurityError("Missing bound callback state")
         
         # 修正7: HTTPSを使用
         response = requests.post('https://auth.example.com/token', 
@@ -477,34 +480,28 @@ class SecureOAuthClient:
                 'code': code,
                 'client_id': self.client_id,
                 'client_secret': self.client_secret,
-                'code_verifier': verifier
+                'code_verifier': verifier,
+                'redirect_uri': redirect_uri
             },
-            # 修正8: タイムアウト設定
-            timeout=10
+            timeout=10, allow_redirects=False, verify=True
         )
         
         if response.status_code != 200:
-            # 修正9: 詳細なエラー情報を隠す
-            app.logger.error(f"Token exchange failed: {response.text}")
+            # 外部の応答本文や資格情報をログに出さない。
+            app.logger.warning("Token exchange failed")
             raise OAuthError("Token exchange failed")
         
         tokens = response.json()
         
-        # 修正10: セキュアなトークン保存
-        # リフレッシュトークンはHttpOnly Cookieに
-        resp = make_response(redirect('/dashboard'))
-        resp.set_cookie(
-            'refresh_token',
-            value=tokens['refresh_token'],
-            httponly=True,
-            secure=True,
-            samesite='Lax',
-            max_age=2592000  # 30日
-        )
-        
-        # アクセストークンはセッションに（サーバー側）
+        # リフレッシュトークンもアクセストークンもサーバー側の
+        # セッションストアに保持する。通常の Flask cookie session には格納しない。
+        # session はサーバー側ストアに接続済みで、ブラウザへは不透明な
+        # Secure/HttpOnly/SameSite Cookie のセッションIDだけを発行する前提。
+        # CSRF、セッション固定防止、失効はフレームワークで構成・検証する。
+        session['refresh_token'] = tokens.get('refresh_token')
         session['access_token'] = tokens['access_token']
         session['token_expiry'] = time.time() + tokens.get('expires_in', 3600)
+        resp = make_response(redirect('/dashboard'))
         
         return resp
     
@@ -526,8 +523,10 @@ class SecureOAuthClient:
                 'Authorization': f'Bearer {token}',
                 'X-Request-ID': str(uuid.uuid4())  # トレーサビリティ
             },
-            timeout=10
+            timeout=10, allow_redirects=False, verify=True
         )
+        if response.status_code != 200:
+            raise OAuthError("Resource request failed")
         
         return response
     

@@ -2268,26 +2268,20 @@ class SecurityAuditFramework:
                     
                     findings = []
                     
-                    # 1. パスワード複雑性要件
+                    # 1. NIST SP 800-63B-4 §3.1.1.2 の最低長。
+                    # MFA必須と確認できない場合は単要素として保守的に評価。
                     policy = await self.get_password_policy()
-                    
-                    if policy.min_length < 12:
+                    minimum = 8 if getattr(policy, 'mfa_mandatory', None) is True else 15
+                    if policy.min_length < minimum:
                         findings.append({
-                            'severity': 'MEDIUM',
-                            'finding': 'パスワード最小長が12文字未満',
+                            'severity': 'HIGH',
+                            'finding': f'パスワード最小長が{minimum}文字未満',
                             'current': policy.min_length,
-                            'recommended': 12,
-                            'standard': 'NIST SP 800-63B'
+                            'recommended': minimum,
+                            'standard': 'NIST SP 800-63B-4'
                         })
-                    
-                    # 2. パスワード履歴
-                    if policy.history_count < 5:
-                        findings.append({
-                            'severity': 'LOW',
-                            'finding': 'パスワード履歴が不十分',
-                            'current': policy.history_count,
-                            'recommended': 5
-                        })
+                    # 12文字や履歴5回は NIST による必須基準ではない。
+                    # 文字種の強制・定期変更を求めない。漏洩証跡時は変更させる。
                     
                     # 3. 漏洩パスワードチェック
                     if not policy.breach_check_enabled:
@@ -2297,15 +2291,9 @@ class SecurityAuditFramework:
                             'impact': '既知の侵害されたパスワードが使用可能'
                         })
                     
-                    # 4. 実際のパスワード強度分析
-                    strength_analysis = await self.analyze_actual_passwords()
-                    if strength_analysis.weak_password_percentage > 10:
-                        findings.append({
-                            'severity': 'HIGH',
-                            'finding': '弱いパスワードが多数存在',
-                            'percentage': strength_analysis.weak_password_percentage,
-                            'recommendation': 'パスワード強度の強制とユーザー教育'
-                        })
+                    # 4. 実利用者の平文パスワードは収集・分析しない。
+                    # 登録/変更時のblocklist拒否件数等、秘密値を含まない
+                    # 監査済み集計だけを用いる。
                     
                     return AuditResult(
                         area='Password Policies',

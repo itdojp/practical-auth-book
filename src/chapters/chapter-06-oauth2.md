@@ -6,9 +6,10 @@
 
 ## 6.0 実務レビューゲート: OAuth 2.0 / 2.1
 
-2026-05-23時点では、OAuth 2.0 Security Best Current Practice は RFC 9700 として発行済みであり、OAuth 2.1 は IETF Internet-Draft（draft-ietf-oauth-v2-1）である。実装判断では「OAuth 2.1 準拠」と断定せず、RFC 9700 と利用中 IdP の仕様差分を確認する。
+2026-12-31時点では、OAuth 2.0 Security Best Current Practice は RFC 9700 として発行済みであり、OAuth 2.1 は IETF Internet-Draft（[draft-ietf-oauth-v2-1-18](https://datatracker.ietf.org/doc/html/draft-ietf-oauth-v2-1-18)、2026-12-11）である。実装判断では「OAuth 2.1 準拠」と断定せず、RFC 9700 と利用中 IdP の仕様差分を確認する。ブラウザアプリには発行済みの [RFC 10017](https://www.rfc-editor.org/rfc/rfc10017.html) も適用し、BFF、token-mediating backend、ブラウザのみの構成を脅威モデルで比較する。
 
 - ブラウザを経由する認可フローでは Authorization Code + PKCE（`S256`）を標準とし、Implicit Grant と Resource Owner Password Credentials Grant（ROPC）は非推奨であり、新規採用しない。ROPCは既存システムの移行時に限る歴史的な参照として扱う。
+- ROPC は RFC 9700 §2.4 の MUST NOT に従う。既存実装の記述は撤去・移行の分析対象であり、移行期間の新規利用を推奨するものではない。
 - redirect URI は事前登録値と完全一致させ、open redirector、ワイルドカード、環境差分による緩い照合を避ける。
 - `state`、PKCE、OIDC の `nonce`、RFC 9207 の `iss` を、CSRF、code injection、mix-up attack の防御としてどの組み合わせで使うか明示する。
 - 高リスク API では audience restriction、短寿命トークン、refresh token rotation、sender-constrained token（DPoP RFC 9449 や mTLS）、PAR（RFC 9126）の要否を検討する。
@@ -1570,28 +1571,24 @@ class TokenHandlingMistakes:
                 # [OK] 良い例：適切な検証
                 def validate_token(token):
                     try:
-                        # 有効期限も含めて検証
-                        payload = jwt.decode(
-                            token, 
-                            key, 
-                            algorithms=['RS256'],
-                            options={"verify_exp": True}
+                        # この例は固定のAPI向けJWTプロファイルを検証する。
+                        # expected_issuer、expected_audience、key は信頼済み設定。
+                        decoded = jwt.decode_complete(
+                            token, key, algorithms=['RS256'],
+                            issuer=expected_issuer, audience=expected_audience,
+                            options={"require": ["exp", "iss", "aud", "sub"]}
                         )
-                        
-                        # 追加の検証
-                        if 'aud' in payload and payload['aud'] != expected_audience:
-                            raise InvalidAudienceError()
-                        
-                        if 'iss' in payload and payload['iss'] != expected_issuer:
-                            raise InvalidIssuerError()
-                        
-                        return payload
-                        
+                        if decoded['header'].get('typ') != 'at+jwt':
+                            raise jwt.InvalidTokenError("Wrong token type")
+                        # 実サービスでは scope、認可対象、プロファイルの全必須claim
+                        # と鍵の用途も検証する。ID TokenとAPI用access tokenを混同しない。
+                        return decoded['payload']
+
                     except jwt.ExpiredSignatureError:
                         logging.warning("Token expired")
                         raise
-                    except jwt.InvalidTokenError as e:
-                        logging.error(f"Invalid token: {e}")
+                    except jwt.InvalidTokenError:
+                        logging.warning("Invalid access token")
                         raise
                 '''
             }
