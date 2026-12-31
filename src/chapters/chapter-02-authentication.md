@@ -583,17 +583,16 @@ class PasswordPolicy:
         
         return len(issues) == 0, issues
 
-# より良いアプローチ：パスフレーズ
-def generate_passphrase(word_count=4):
-    """記憶しやすく強力なパスフレーズを生成"""
-    import random
-    
-    # 一般的な単語のリスト（実際はもっと大きなリストを使用）
-    words = ['correct', 'horse', 'battery', 'staple', 'cloud', 
-             'mountain', 'river', 'sunset', 'coffee', 'purple']
-    
-    passphrase = random.sample(words, word_count)
-    return ' '.join(passphrase)
+# より良いアプローチ：パスフレーズ（各単語を独立に安全な乱数で選ぶ）
+def generate_passphrase(words, word_count=4):
+    """信頼できる大きな単語リストを呼出側が渡す。"""
+    import secrets
+
+    if len(words) < 7776 or len(set(words)) != len(words):
+        raise ValueError("Distinct word list of at least 7776 words required")
+    if word_count < 4:
+        raise ValueError("At least four words required in this example")
+    return ' '.join(secrets.choice(words) for _ in range(word_count))
 
 # エントロピーの比較
 import math
@@ -632,11 +631,13 @@ class PasswordManager:
             iterations=100000
         ).read(32)
     
-    def generate_password(self, length=20, memorizable=False):
-        """強力なパスワードを自動生成"""
+    def generate_password(self, length=20, memorizable=False, words=None):
+        """強力なパスワードの生成例"""
         if memorizable:
-            # 記憶可能なパスフレーズ
-            return generate_passphrase()
+            # 大きな検証済み単語リストを明示して渡す。
+            if words is None:
+                raise ValueError("Passphrase word list required")
+            return generate_passphrase(words)
         else:
             # ランダムな強力パスワード
             import secrets

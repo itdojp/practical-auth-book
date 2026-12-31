@@ -30,9 +30,13 @@
   - URL: https://www.rfc-editor.org/rfc/rfc9449
   - 説明: sender-constrained tokenをアプリケーション層で実現する仕様
 
+- **RFC 10017**: OAuth 2.0 for Browser-Based Applications
+  - URL: https://www.rfc-editor.org/rfc/rfc10017.html
+  - 説明: BFF等の構成、ブラウザのトークン保護、公開クライアントの安全対策。
+
 - **OAuth 2.1 Authorization Framework (Internet-Draft)**
   - URL: https://datatracker.ietf.org/doc/draft-ietf-oauth-v2-1/
-  - 説明: OAuth 2.0 Security BCP等を取り込む作業中の仕様。実装時はdraft番号と確認日を記録する
+  - 説明: OAuth 2.0 Security BCP等を取り込む作業中の仕様。2026-12-31確認時点は draft-ietf-oauth-v2-1-18（2026-12-11）。発行済みRFCと区別して扱う。
 
 ### OpenID Connect
 
@@ -74,7 +78,7 @@
 
 - **Web Authentication Level 3**
   - URL: https://www.w3.org/TR/webauthn-3/
-  - 説明: WebAuthn APIの現行候補仕様。実装時はブラウザ対応状況も確認する
+  - 説明: 2026-08-25に W3C Recommendation として発行（2026-12-31確認）。個別のブラウザ・認証器の実装状況は別途確認する。固定版: https://www.w3.org/TR/2026/REC-webauthn-3-20260825/
 
 - **FIDO2: CTAP 2.2 Proposed Standard**
   - URL: https://fidoalliance.org/specs/fido-v2.2-ps-20250714/fido-client-to-authenticator-protocol-v2.2-ps-20250714.html

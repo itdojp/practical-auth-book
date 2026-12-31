@@ -7,7 +7,9 @@ title: "付録E-7: 第7章演習問題解答"
 
 ## 問題1：OpenID Connect実装
 
-### 解答
+### 解答（検証の構造を説明する単一 issuer の学習例）
+
+実務では第7章の Authlib 等の検証済みクライアントを利用する。下の低レベル例は RS256 の単一信頼済み issuer/endpoint を管理設定で固定し、PKCE・nonce・state・署名・必須 claim・UserInfo 主体一致を説明する部分例であり、完成した認証サービスではない。実環境にはエンドポイント許可リスト、鍵ローテーション、共有セッションの原子的消費・再生成、Cookie/CSRF、監査、再認証の実装・試験が必要。
 
 ```python
 import json
@@ -131,16 +133,16 @@ class OpenIDConnectRP:
             'nonce': nonce
         }
         
-        # 追加パラメータ
+        # セキュリティパラメータの上書きを許さず、S256を必須とする。
+        if set(kwargs) - {'prompt'}:
+            raise SecurityError("Unsupported authorization option")
         params.update(kwargs)
-        
-        # PKCEサポート確認
-        if 'code_challenge_methods_supported' in self.provider_config:
-            if 'S256' in self.provider_config['code_challenge_methods_supported']:
-                verifier, challenge = self._generate_pkce()
-                self.sessions[session_id]['code_verifier'] = verifier
-                params['code_challenge'] = challenge
-                params['code_challenge_method'] = 'S256'
+        if 'S256' not in self.provider_config.get('code_challenge_methods_supported', []):
+            raise SecurityError("S256 is required in this example")
+        verifier, challenge = self._generate_pkce()
+        self.sessions[session_id]['code_verifier'] = verifier
+        params['code_challenge'] = challenge
+        params['code_challenge_method'] = 'S256'
         
         auth_url = f"{self.provider_config['authorization_endpoint']}?{urlencode(params)}"
         
@@ -164,20 +166,24 @@ class OpenIDConnectRP:
     def handle_authorization_response(self, authorization_response_url: str) -> Dict:
         """認可レスポンスの処理"""
         
-        # URLパラメータ解析
+        # 登録された callback の origin/path と完全一致させる。
         parsed = urlparse(authorization_response_url)
-        params = parse_qs(parsed.query)
+        target = urlparse(self.redirect_uri)
+        if (parsed.scheme, parsed.netloc, parsed.path) != (
+            target.scheme, target.netloc, target.path
+        ) or parsed.fragment or parsed.params or parsed.scheme != 'https':
+            raise SecurityError("Unexpected callback")
+        params = parse_qs(parsed.query, keep_blank_values=True)
         
         # エラーチェック
         if 'error' in params:
             error = params['error'][0]
             error_description = params.get('error_description', [''])[0]
-            raise Exception(f"Authorization error: {error} - {error_description}")
+            raise SecurityError("Authorization failed")
         
-        # 必須パラメータ確認
-        if 'code' not in params or 'state' not in params:
-            raise ValueError("Missing required parameters")
-        
+        # 必須パラメータは空や重複を拒否。
+        if any(len(params.get(k, [])) != 1 or not params[k][0] for k in ('code', 'state')):
+            raise ValueError("Missing or ambiguous callback parameters")
         code = params['code'][0]
         state = params['state'][0]
         
@@ -186,17 +192,12 @@ class OpenIDConnectRP:
         if not session_id or session_id not in self.sessions:
             raise SecurityError("Session not found")
         
-        oidc_session = self.sessions[session_id]
-        
-        # セッション有効期限（10分）
+        # 単一プロセス学習例。実運用は原子的に一度だけ消費する。
+        oidc_session = self.sessions.pop(session_id)
         if time.time() - oidc_session['created_at'] > 600:
-            del self.sessions[session_id]
             raise SecurityError("Session expired")
-        
-        # State検証
-        if state != oidc_session['state']:
-            raise SecurityError("State mismatch - possible CSRF attack")
-        
+        if not state or not secrets.compare_digest(state, oidc_session['state']):
+            raise SecurityError("Invalid state")
         # トークン交換
         tokens = self._exchange_code_for_tokens(code, oidc_session)
         
@@ -206,12 +207,15 @@ class OpenIDConnectRP:
             oidc_session['nonce']
         )
         
-        # UserInfo取得
+        # UserInfo の主体は検証済み ID Token の主体と完全一致が必要。
         user_info = {}
         if 'userinfo_endpoint' in self.provider_config and 'access_token' in tokens:
             user_info = self._fetch_userinfo(tokens['access_token'])
-        
-        # セッション情報更新
+            if user_info.get('sub') != id_token_claims['sub']:
+                raise SecurityError("UserInfo subject mismatch")
+
+        # 認証成功時には新しいセッションIDを発行する。
+        session_id = secrets.token_urlsafe(32)
         self.sessions[session_id] = {
             'authenticated': True,
             'id_token_claims': id_token_claims,
@@ -219,7 +223,7 @@ class OpenIDConnectRP:
             'access_token': tokens.get('access_token'),
             'refresh_token': tokens.get('refresh_token'),
             'authenticated_at': time.time(),
-            'expires_at': time.time() + tokens.get('expires_in', 3600)
+            'expires_at': min(id_token_claims['exp'], time.time() + tokens.get('expires_in', 3600))
         }
         
         return {
@@ -251,22 +255,23 @@ class OpenIDConnectRP:
         )
         
         if response.status_code != 200:
-            raise Exception(f"Token exchange failed: {response.text}")
+            raise SecurityError("Token exchange failed")
         
         return response.json()
     
     def _verify_id_token(self, id_token: str, nonce: str) -> Dict:
         """IDトークンの完全な検証"""
         
-        # ヘッダー解析
+        # ヘッダーから許可アルゴリズムを決めない。検証設定は固定RS256。
         header = jwt.get_unverified_header(id_token)
-        
-        # 署名鍵の取得
+        if header.get('alg') != 'RS256':
+            raise SecurityError("Unexpected signing algorithm")
         kid = header.get('kid')
         if not kid or kid not in self.jwks:
-            raise ValueError(f"Unknown key ID: {kid}")
-        
+            raise SecurityError("Unknown signing key")
         jwk = self.jwks[kid]
+        if jwk.get('alg', 'RS256') != 'RS256' or jwk.get('use', 'sig') != 'sig':
+            raise SecurityError("Unexpected signing key")
         
         # 公開鍵の構築（RSA）
         if jwk['kty'] == 'RSA':
@@ -279,25 +284,26 @@ class OpenIDConnectRP:
             claims = jwt.decode(
                 id_token,
                 public_key,
-                algorithms=[header['alg']],
+                algorithms=['RS256'],
                 audience=self.client_id,
                 issuer=self.issuer,
                 options={
+                    'require': ['iss', 'sub', 'aud', 'exp', 'iat'],
                     'verify_signature': True,
                     'verify_aud': True,
                     'verify_iss': True,
                     'verify_exp': True,
-                    'verify_iat': True,
-                    'require_exp': True,
-                    'require_iat': True
+                    'verify_iat': True
                 }
             )
-        except jwt.PyJWTError as e:
-            raise SecurityError(f"ID token verification failed: {e}")
+        except jwt.PyJWTError:
+            raise SecurityError("ID token verification failed")
         
-        # Nonce検証
-        if claims.get('nonce') != nonce:
+        # ログイン用nonce必須。更新ID Tokenはこの検証関数で処理しない。
+        if not nonce or claims.get('nonce') != nonce:
             raise SecurityError("Nonce mismatch")
+        if not isinstance(claims.get('sub'), str) or not claims['sub']:
+            raise SecurityError("Missing subject")
         
         # 追加検証
         self._validate_id_token_claims(claims)
@@ -343,7 +349,10 @@ class OpenIDConnectRP:
             if current_time - claims['auth_time'] > max_age:
                 raise SecurityError("Authentication too old")
         
-        # azp（Authorized Party）の検証
+        # この単一クライアント例は複数audienceを受け付けない。
+        audience = claims['aud']
+        if audience not in (self.client_id, [self.client_id]):
+            raise SecurityError("Unexpected audience")
         if 'azp' in claims and claims['azp'] != self.client_id:
             raise SecurityError("Authorized party mismatch")
     
@@ -357,7 +366,7 @@ class OpenIDConnectRP:
         )
         
         if response.status_code != 200:
-            raise Exception(f"UserInfo fetch failed: {response.text}")
+            raise SecurityError("UserInfo fetch failed")
         
         return response.json()
     
@@ -370,62 +379,19 @@ class OpenIDConnectRP:
             return None
         
         # 有効期限チェック
-        if session_data.get('expires_at', 0) < time.time():
-            # セッション期限切れ
-            if 'refresh_token' in session_data:
-                # リフレッシュ試行
-                try:
-                    self._refresh_session(session_id)
-                    session_data = self.sessions[session_id]
-                except:
-                    del self.sessions[session_id]
-                    return None
-            else:
-                del self.sessions[session_id]
-                return None
+        if session_data.get('expires_at', 0) <= time.time():
+            # この学習例は期限切れ時に再ログインを要求する。
+            # 更新ID Tokenの厳密な同一主体検証（OIDC Core 12.2）は
+            # ライブラリを使用する別の実装とする。
+            del self.sessions[session_id]
+            return None
         
         return session_data
     
     def _refresh_session(self, session_id: str):
-        """セッションのリフレッシュ"""
-        
-        session_data = self.sessions[session_id]
-        refresh_token = session_data.get('refresh_token')
-        
-        if not refresh_token:
-            raise ValueError("No refresh token available")
-        
-        # トークンリフレッシュ
-        token_data = {
-            'grant_type': 'refresh_token',
-            'refresh_token': refresh_token,
-            'client_id': self.client_id,
-            'client_secret': self.client_secret
-        }
-        
-        response = requests.post(
-            self.provider_config['token_endpoint'],
-            data=token_data,
-            headers={'Accept': 'application/json'},
-            timeout=10
-        )
-        
-        if response.status_code != 200:
-            raise Exception(f"Token refresh failed: {response.text}")
-        
-        tokens = response.json()
-        
-        # セッション更新
-        session_data['access_token'] = tokens['access_token']
-        session_data['expires_at'] = time.time() + tokens.get('expires_in', 3600)
-        
-        if 'refresh_token' in tokens:
-            session_data['refresh_token'] = tokens['refresh_token']
-        
-        if 'id_token' in tokens:
-            # 新しいIDトークンの検証
-            id_token_claims = self._verify_id_token(tokens['id_token'], None)
-            session_data['id_token_claims'] = id_token_claims
+        """更新処理は対象外。再認証へ戻す。"""
+        self.sessions.pop(session_id, None)
+        raise SecurityError("Reauthentication required")
     
     def logout(self, session_id: str):
         """ログアウト処理"""
@@ -514,8 +480,8 @@ def callback():
         
         return redirect(url_for('profile'))
         
-    except Exception as e:
-        return f"Authentication failed: {e}", 400
+    except Exception:
+        return "Authentication failed", 400
 
 @app.route('/profile')
 @require_auth

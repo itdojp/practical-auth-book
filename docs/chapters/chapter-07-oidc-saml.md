@@ -557,90 +557,52 @@ class OpenIDConnectFlows:
             'implementation': '''
             from authlib.integrations.flask_client import OAuth
             import secrets
-            
+
             class OpenIDConnectClient:
+                # 固定した信頼済み issuer / client / callback を運用設定で管理する。
                 def __init__(self, app):
                     self.oauth = OAuth(app)
                     self.client = self.oauth.register(
                         name='oidc',
-                        client_id='your-client-id',
-                        client_secret='your-client-secret',
+                        client_id=app.config['OIDC_CLIENT_ID'],
+                        client_secret=app.config['OIDC_CLIENT_SECRET'],
+                        issuer='https://op.example.com',
                         server_metadata_url='https://op.example.com/.well-known/openid-configuration',
                         client_kwargs={
-                            'scope': 'openid profile email'
+                            'scope': 'openid profile email',
+                            'code_challenge_method': 'S256'
                         }
                     )
                 
                 def login(self):
-                    """ログイン開始"""
-                    # nonce生成（リプレイ攻撃対策）
+                    """ログイン開始。Cookieのsession管理は適切に構成済みとする。"""
                     nonce = secrets.token_urlsafe(32)
                     session['nonce'] = nonce
-                    
-                    redirect_uri = url_for('callback', _external=True)
                     return self.client.authorize_redirect(
-                        redirect_uri,
+                        'https://app.example.com/callback',
                         nonce=nonce
                     )
-                
+
                 def callback(self):
-                    """コールバック処理"""
-                    # トークン取得
-                    token = self.client.authorize_access_token()
-                    
-                    # IDトークンの検証
+                    """Authlib の現在の OIDC クライアント検証を利用する。"""
                     nonce = session.pop('nonce', None)
-                    id_token = token.get('id_token')
-                    
-                    claims = self._verify_id_token(id_token, nonce)
-                    
-                    # ユーザー情報取得（必要な場合）
-                    if 'userinfo_endpoint' in self.client.server_metadata:
-                        user_info = self.client.get('userinfo').json()
-                        claims.update(user_info)
-                    
-                    return claims
-                
-                def _verify_id_token(self, id_token, nonce):
-                    """IDトークンの検証"""
-                    # JWTの検証
-                    claims = jwt.decode(
-                        id_token,
-                        self.client.jwks,
-                        claims_options={
-                            "iss": {"essential": True, "value": self.client.server_metadata['issuer']},
-                            "aud": {"essential": True, "value": self.client.client_id},
-                            "exp": {"essential": True},
-                            "iat": {"essential": True}
-                        }
-                    )
-                    
-                    # nonce検証
-                    if claims.get('nonce') != nonce:
-                        raise SecurityError("Nonce mismatch")
-                    
-                    # 追加の検証
-                    self._validate_timestamps(claims)
-                    
-                    return claims
-                
-                def _validate_timestamps(self, claims):
-                    """タイムスタンプの検証"""
-                    current_time = int(time.time())
-                    
-                    # 有効期限
-                    if current_time >= claims['exp']:
-                        raise TokenExpiredError("ID token expired")
-                    
-                    # 発行時刻（未来でないこと）
-                    if claims['iat'] > current_time + 60:  # 1分の猶予
-                        raise SecurityError("Token issued in the future")
-                    
-                    # 認証時刻（あまりに古くないこと）
-                    if 'auth_time' in claims:
-                        max_age = 3600  # 1時間
-                        if current_time - claims['auth_time'] > max_age:
-                            raise ReauthenticationRequired("Authentication too old")
+                    if not nonce:
+                        raise SecurityError("Missing expected nonce")
+                    token = self.client.authorize_access_token()
+                    # openid scope の authorize_access_token は state と
+                    # ID Token を検証し、検証済み claim を userinfo に格納する。
+                    claims = token.get('userinfo')
+                    if not token.get('id_token') or not claims:
+                        raise SecurityError("Missing verified ID Token")
+                    if (claims.get('nonce') != nonce or
+                        claims.get('iss') != 'https://op.example.com' or
+                        not isinstance(claims.get('sub'), str) or not claims['sub']):
+                        raise SecurityError("Invalid authentication claims")
+                    # ローカルアカウント識別は (iss, sub) を使う。
+                    # 追加の UserInfo API を呼ぶ場合も sub が完全一致することを
+                    # 検証し、ID Tokenの認証クレームを上書きしない。
+                    return {'iss': claims['iss'], 'sub': claims['sub']}
+
             '''
         }
     

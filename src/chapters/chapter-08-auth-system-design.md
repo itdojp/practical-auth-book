@@ -1729,7 +1729,7 @@ class ErrorHandlingDesign:
                     'http_status': 400,
                     'examples': [
                         'メールアドレスの形式が正しくありません',
-                        'パスワードは8文字以上必要です',
+                        '単要素のパスワードは15文字以上必要です',
                         '利用規約への同意が必要です'
                     ]
                 },
@@ -1802,8 +1802,8 @@ class ErrorHandlingDesign:
                     'details': {
                         'email': ['メールアドレスの形式が正しくありません'],
                         'password': [
-                            'パスワードは8文字以上必要です',
-                            '少なくとも1つの数字を含めてください'
+                            '単要素のパスワードは15文字以上必要です',
+                            'よく使われる文字列や漏洩済みパスワードは使用できません'
                         ]
                     }
                 }
@@ -1908,55 +1908,23 @@ class UsabilityEnhancements:
             
             'helpful_feedback': {
                 'password_strength': '''
-                function checkPasswordStrength(password) {
-                    const feedback = {
-                        score: 0,
-                        suggestions: []
+                function checkPasswordStrength(password, mfaMandatory = false) {
+                    // 長さだけを判定。文字種・見た目から安全性を断定しない。
+                    // MFAが必須の場合だけ8文字を最低値とする。
+                    const minLength = mfaMandatory === true ? 8 : 15;
+                    const length = [...password.normalize('NFC')].length;
+                    if (length < minLength) {
+                        return {
+                            suggestions: [minLength + '文字以上にしてください'],
+                            strength: 'weak', color: '#dc3545', text: '最低長未満'
+                        };
+                    }
+                    return {
+                        suggestions: ['サーバー側で漏洩済み・推測されやすい値を照合します'],
+                        strength: 'unknown', color: '#6c757d', text: '長さの条件を満たす'
                     };
-                    
-                    // 長さチェック
-                    if (password.length < 8) {
-                        feedback.suggestions.push('8文字以上にしてください');
-                    } else if (password.length < 12) {
-                        feedback.score += 1;
-                        feedback.suggestions.push('12文字以上だとより安全です');
-                    } else {
-                        feedback.score += 2;
-                    }
-                    
-                    // 文字種チェック
-                    const patterns = {
-                        lowercase: /[a-z]/,
-                        uppercase: /[A-Z]/,
-                        numbers: /[0-9]/,
-                        special: /[^A-Za-z0-9]/
-                    };
-                    
-                    let types = 0;
-                    for (const [type, pattern] of Object.entries(patterns)) {
-                        if (pattern.test(password)) {
-                            types++;
-                        }
-                    }
-                    
-                    feedback.score += types;
-                    
-                    // 強度表示
-                    if (feedback.score <= 2) {
-                        feedback.strength = 'weak';
-                        feedback.color = '#dc3545';
-                        feedback.text = '弱い';
-                    } else if (feedback.score <= 4) {
-                        feedback.strength = 'medium';
-                        feedback.color = '#ffc107';
-                        feedback.text = '普通';
-                    } else {
-                        feedback.strength = 'strong';
-                        feedback.color = '#28a745';
-                        feedback.text = '強い';
-                    }
-                    
-                    return feedback;
+                    // サーバー側のブロックリスト照合や保存方法は別途必要。
+                    // 入力を第三者サービスやログに送らない。
                 }
                 ''',
                 
